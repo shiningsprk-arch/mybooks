@@ -1233,7 +1233,7 @@
       <div class="settings-savebar-actions">
         <v-btn
           color="primary"
-          :disabled="dirtyCount === 0"
+          :disabled="dirtyCount === 0 || saving"
           @click="saveSettings"
         >
           <v-icon left>mdi-content-save</v-icon>{{ $t("settings.save") }}
@@ -2718,6 +2718,78 @@ export default {
             ],
           },
           {
+            id: "push-email-import",
+            icon: "mdi-email-search",
+            title: "settings.email_import",
+            desc: "settings.email_import_description",
+            fields: [
+              {
+                icon: "mdi-toggle-switch",
+                key: "ENABLE_EMAIL_IMPORT",
+                label: "settings.enable_email_import",
+                type: "checkbox",
+              },
+              { icon: "mdi-server", key: "EMAIL_IMPORT_IMAP_SERVER", label: "settings.email_import_imap_server" },
+              { icon: "mdi-numeric", key: "EMAIL_IMPORT_IMAP_PORT", label: "settings.email_import_imap_port", type: "number" },
+              {
+                icon: "mdi-lock",
+                key: "EMAIL_IMPORT_IMAP_SSL",
+                label: "settings.email_import_imap_ssl",
+                type: "checkbox",
+              },
+              {
+                icon: "mdi-account",
+                key: "EMAIL_IMPORT_USE_SMTP_ACCOUNT",
+                label: "settings.email_import_use_smtp",
+                type: "checkbox",
+              },
+              { icon: "mdi-account", key: "EMAIL_IMPORT_USERNAME", label: "settings.email_import_username" },
+              { icon: "mdi-lock", key: "EMAIL_IMPORT_PASSWORD", label: "settings.email_import_password" },
+              { icon: "mdi-folder", key: "EMAIL_IMPORT_FOLDER", label: "settings.email_import_folder" },
+              { icon: "mdi-timer-sand", key: "EMAIL_IMPORT_POLL_INTERVAL", label: "settings.email_import_poll_interval", type: "number" },
+              {
+                icon: "mdi-file",
+                key: "EMAIL_IMPORT_EXT_WHITELIST",
+                label: "settings.email_import_ext_whitelist",
+                type: "textarea",
+              },
+              { icon: "mdi-database", key: "EMAIL_IMPORT_MAX_SIZE_MB", label: "settings.email_import_max_size", type: "number" },
+              { icon: "mdi-paperclip", key: "EMAIL_IMPORT_MAX_PER_MESSAGE", label: "settings.email_import_max_per_message", type: "number" },
+              { icon: "mdi-email-multiple", key: "EMAIL_IMPORT_MAX_PER_CYCLE", label: "settings.email_import_max_per_cycle", type: "number" },
+              { icon: "mdi-format-list-numbered", key: "EMAIL_IMPORT_MAX_PENDING_ITEMS", label: "settings.email_import_max_pending", type: "number" },
+              { icon: "mdi-harddisk", key: "EMAIL_IMPORT_MAX_QUARANTINE_MB", label: "settings.email_import_max_quarantine", type: "number" },
+              { icon: "mdi-calendar-remove", key: "EMAIL_IMPORT_RETENTION_DAYS", label: "settings.email_import_retention_days", type: "number" },
+              {
+                icon: "mdi-email-check",
+                key: "EMAIL_IMPORT_AFTER_PROCESS",
+                label: "settings.email_import_after_process",
+                type: "select",
+                items: [
+                  { text: this.$t("settings.email_import_after_mark_read"), value: "mark_read" },
+                  { text: this.$t("settings.email_import_after_move"), value: "move" },
+                  { text: this.$t("settings.email_import_after_keep"), value: "keep" },
+                ],
+              },
+              { icon: "mdi-folder-move", key: "EMAIL_IMPORT_MOVE_FOLDER", label: "settings.email_import_move_folder" },
+              {
+                icon: "mdi-eye-off",
+                key: "EMAIL_IMPORT_SOLE",
+                label: "settings.email_import_sole",
+                type: "checkbox",
+              },
+              {
+                icon: "mdi-bell",
+                key: "EMAIL_IMPORT_NOTIFY_ADMIN",
+                label: "settings.email_import_notify",
+                type: "checkbox",
+              },
+            ],
+            actions: [
+              { icon: "mdi-connection", label: "settings.email_import_test", action: "testEmailImport" },
+              { icon: "mdi-sync", label: "settings.email_import_check", action: "checkEmailImport" },
+            ],
+          },
+          {
             id: "push-tpl",
             icon: "mdi-email-send",
             title: "settings.sec_push_tpl",
@@ -2837,6 +2909,13 @@ export default {
       this.siteIconStamp = Date.now();
 
       if (this.settings) {
+        if (Array.isArray(this.settings["EMAIL_IMPORT_EXT_WHITELIST"])) {
+          this.$set(
+            this.settings,
+            "EMAIL_IMPORT_EXT_WHITELIST",
+            this.settings["EMAIL_IMPORT_EXT_WHITELIST"].join(", ")
+          );
+        }
         if (!Object.prototype.hasOwnProperty.call(this.settings, "AI_FILL_PROMPT")) {
           this.$set(this.settings, "AI_FILL_PROMPT", "");
         }
@@ -2975,6 +3054,9 @@ export default {
     trashLoading: false,
     trashConfirmDialog: false,
     saveConfirmDialog: false,
+    saveSeq: 0,
+    saving: false,
+    saveQueued: false,
     restartConfirmDialog: false,
     unsavedLeaveDialog: false,
     pendingLeave: null,
@@ -3770,6 +3852,11 @@ export default {
       this.saveSettings();
     },
     saveSettings: function () {
+      if (this.saving) {
+        // 保存期间的新修改不能静默丢弃：当前请求结束后用最新状态再保存一次。
+        this.saveQueued = true;
+        return;
+      }
       const ignoreProblems = this.scanIgnoreDirProblems;
       if (ignoreProblems.invalid.length > 0) {
         this.$alert(
@@ -3800,11 +3887,21 @@ export default {
       }
       // 规范化只作用于提交副本：BOOK_NAV 的 parse→serialize 往返不恒等，
       // 若先改写 live settings，保存失败会留下用户没动过的假 diff 且无自愈出口
+      const pendingWhitelistText =
+        typeof this.settings["EMAIL_IMPORT_EXT_WHITELIST"] === "string"
+          ? this.settings["EMAIL_IMPORT_EXT_WHITELIST"]
+          : null;
       const payload = JSON.parse(JSON.stringify(this.settings));
       payload["BOOK_NAV"] = this.serializeBookNav(this.bookNavList);
       payload["SCAN_IGNORE_DIRS"] = (payload["SCAN_IGNORE_DIRS"] || [])
         .map((name) => (name || "").trim())
         .filter(Boolean);
+      if (typeof payload["EMAIL_IMPORT_EXT_WHITELIST"] === "string") {
+        payload["EMAIL_IMPORT_EXT_WHITELIST"] = payload["EMAIL_IMPORT_EXT_WHITELIST"]
+          .split(/[,;\s]+/)
+          .map((ext) => ext.trim().toLowerCase())
+          .filter(Boolean);
+      }
       // showToken is view state only; the server drops incomplete entries.
       payload["READER_MYDICTS"] = (payload["READER_MYDICTS"] || []).map((dict) => {
         const entry = { ...dict };
@@ -3822,10 +3919,22 @@ export default {
       // 快照取提交时刻的值：保存期间的新编辑不会被视为已持久化
       const savedSnapshot = JSON.parse(JSON.stringify(payload));
       const savedNav = JSON.parse(JSON.stringify(this.bookNavList));
+      const pendingLive = {
+        BOOK_NAV: JSON.stringify(this.settings["BOOK_NAV"]),
+        SCAN_IGNORE_DIRS: JSON.stringify(this.settings["SCAN_IGNORE_DIRS"]),
+        READER_MYDICTS: JSON.stringify(this.settings["READER_MYDICTS"]),
+        site_language: JSON.stringify(this.settings["site_language"]),
+      };
+      const saveSeq = ++this.saveSeq;
+      this.saving = true;
       this.$backend("/admin/settings", {
         method: "POST",
         body: JSON.stringify(payload),
       }).then((rsp) => {
+        if (saveSeq !== this.saveSeq) {
+          // 连续保存时旧响应不能覆盖后来请求的 live/snapshot。
+          return;
+        }
         if (rsp.err != "ok") {
           this.$alert("error", rsp.msg || this.$t("settings.save_error"));
           return;
@@ -3843,40 +3952,82 @@ export default {
         const serverSettings = rsp.rsp || {};
         effectKeys.forEach((key) => {
           if (key in serverSettings) {
-            this.$set(this.settings, key, serverSettings[key]);
+            // 请求期间被改过的键保留用户新值；快照始终记录服务器确认值。
+            if (JSON.stringify(this.settings[key]) === JSON.stringify(payload[key])) {
+              this.$set(this.settings, key, serverSettings[key]);
+            }
             savedSnapshot[key] = serverSettings[key];
           }
         });
         this.$store.commit("refresh_sys");
-        // 服务端确认后才把规范化结果落到本地状态与 localStorage
-        this.settings["BOOK_NAV"] = payload["BOOK_NAV"];
-        this.settings["SCAN_IGNORE_DIRS"] = payload["SCAN_IGNORE_DIRS"];
-        this.settings["READER_MYDICTS"] = payload["READER_MYDICTS"];
-        this.settings["site_language"] = payload["site_language"];
-        if (this.settings["site_language"] !== "") {
-          this.$i18n.locale = this.settings["site_language"];
+        // 服务端确认后才把规范化结果落到本地状态与 localStorage；
+        // 请求期间的新编辑不覆盖，留给 saveQueued 的下一轮保存。
+        if (
+          JSON.stringify(this.settings["BOOK_NAV"]) === pendingLive.BOOK_NAV
+        ) {
+          this.settings["BOOK_NAV"] = payload["BOOK_NAV"];
+        }
+        if (
+          JSON.stringify(this.settings["SCAN_IGNORE_DIRS"]) ===
+          pendingLive.SCAN_IGNORE_DIRS
+        ) {
+          this.settings["SCAN_IGNORE_DIRS"] = payload["SCAN_IGNORE_DIRS"];
+        }
+        if (
+          JSON.stringify(this.settings["READER_MYDICTS"]) ===
+          pendingLive.READER_MYDICTS
+        ) {
+          this.settings["READER_MYDICTS"] = payload["READER_MYDICTS"];
+        }
+        if (
+          JSON.stringify(this.settings["site_language"]) ===
+          pendingLive.site_language
+        ) {
+          this.settings["site_language"] = payload["site_language"];
+          if (this.settings["site_language"] !== "") {
+            this.$i18n.locale = this.settings["site_language"];
+          }
         }
         if (process.client) {
-          if (this.settings["MAX_UPLOAD_SIZE"] !== "") {
+          // localStorage 只写服务器已确认的提交值，避免把未保存编辑写进去。
+          if (savedSnapshot["MAX_UPLOAD_SIZE"] !== "") {
             localStorage.setItem(
               "max_upload_size",
-              this.settings["MAX_UPLOAD_SIZE"]
+              savedSnapshot["MAX_UPLOAD_SIZE"]
             );
           }
 
-          if (this.settings["CHUNK_UPLOAD_SIZE"] !== "") {
+          if (savedSnapshot["CHUNK_UPLOAD_SIZE"] !== "") {
             localStorage.setItem(
               "chunk_upload_size",
-              this.settings["CHUNK_UPLOAD_SIZE"]
+              savedSnapshot["CHUNK_UPLOAD_SIZE"]
             );
           }
 
-          localStorage.setItem("indexPage", this.settings["INDEX_PAGE_TYPE"]);
-          localStorage.setItem("aiEnabled", this.settings["AI_ENABLED"]);
+          localStorage.setItem("indexPage", savedSnapshot["INDEX_PAGE_TYPE"]);
+          localStorage.setItem("aiEnabled", savedSnapshot["AI_ENABLED"]);
           localStorage.setItem(
             "defaultPageSize",
-            this.settings["DEFAULT_PAGE_SIZE"]
+            savedSnapshot["DEFAULT_PAGE_SIZE"]
           );
+        }
+        // 白名单在 payload 里是数组、页面里是逗号字符串；保存后两边都归一到字符串，
+        // 否则 live settings 与 snapshot 类型不一致，会永久显示「有未保存修改」。
+        // 若请求期间用户又改了输入框，不能把新编辑覆盖回旧提交值，只更新快照。
+        if (Array.isArray(payload["EMAIL_IMPORT_EXT_WHITELIST"])) {
+          const serverWhitelist = Array.isArray(
+            serverSettings["EMAIL_IMPORT_EXT_WHITELIST"]
+          )
+            ? serverSettings["EMAIL_IMPORT_EXT_WHITELIST"]
+            : payload["EMAIL_IMPORT_EXT_WHITELIST"];
+          const whitelistText = serverWhitelist.join(", ");
+          if (
+            pendingWhitelistText !== null &&
+            this.settings["EMAIL_IMPORT_EXT_WHITELIST"] === pendingWhitelistText
+          ) {
+            this.$set(this.settings, "EMAIL_IMPORT_EXT_WHITELIST", whitelistText);
+          }
+          savedSnapshot["EMAIL_IMPORT_EXT_WHITELIST"] = whitelistText;
         }
         this.snapshot = savedSnapshot;
         this.bookNavSnapshot = savedNav;
@@ -3885,6 +4036,15 @@ export default {
         this.forceLiteGroups = false;
         this.forceCacheSize = false;
         this.$alert("success", rsp.msg || this.$t("settings.save_success"));
+      }).catch((err) => {
+        const text = typeof err === "string" ? err : (err && err.message);
+        this.$alert("error", text || this.$t("settings.save_error"));
+      }).finally(() => {
+        this.saving = false;
+        if (this.saveQueued) {
+          this.saveQueued = false;
+          this.$nextTick(() => this.saveSettings());
+        }
       });
     },
     restartServer: function () {
@@ -3944,6 +4104,43 @@ export default {
       this.$backend("/admin/testmail", {
         method: "POST",
         body: data,
+      }).then((rsp) => {
+        if (rsp.err != "ok") {
+          this.$alert("error", rsp.msg);
+        } else {
+          this.$alert("success", rsp.msg);
+        }
+      });
+    },
+    testEmailImport: function () {
+      const s = this.settings || {};
+      const payload = {
+        imap_server: s["EMAIL_IMPORT_IMAP_SERVER"] || "",
+        imap_port: s["EMAIL_IMPORT_IMAP_PORT"] || 993,
+        imap_ssl: !!s["EMAIL_IMPORT_IMAP_SSL"],
+        use_smtp_account: !!s["EMAIL_IMPORT_USE_SMTP_ACCOUNT"],
+        username: s["EMAIL_IMPORT_USERNAME"] || "",
+        password: s["EMAIL_IMPORT_PASSWORD"] || "",
+        folder: s["EMAIL_IMPORT_FOLDER"] || "INBOX",
+        smtp_server: s["smtp_server"] || "",
+        smtp_username: s["smtp_username"] || "",
+        smtp_password: s["smtp_password"] || "",
+      };
+      this.$backend("/email-import/test", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }).then((rsp) => {
+        if (rsp.err != "ok") {
+          this.$alert("error", rsp.msg);
+        } else {
+          this.$alert("success", rsp.msg);
+        }
+      });
+    },
+    checkEmailImport: function () {
+      this.$backend("/admin/email-import/check", {
+        method: "POST",
+        body: "{}",
       }).then((rsp) => {
         if (rsp.err != "ok") {
           this.$alert("error", rsp.msg);
