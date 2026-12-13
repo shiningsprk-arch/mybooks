@@ -302,6 +302,15 @@ function Resolve-ExistingPath {
     return $current
 }
 
+function Test-SamePath {
+    # 与 Tauri 壳的 same_path 对齐：忽略首尾空白、末尾分隔符和大小写。
+    param([string]$Left, [string]$Right)
+    $a = ([string]$Left).Trim().TrimEnd([char[]]@('\', '/'))
+    $b = ([string]$Right).Trim().TrimEnd([char[]]@('\', '/'))
+    if (-not $a -or -not $b) { return $false }
+    return [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase)
+}
+
 # ---------------------------------------------------------------- 统计 / 校验
 
 function Get-TreeStats {
@@ -574,14 +583,48 @@ function Invoke-Migration {
 
     $desktopCfg = Read-DesktopConfig
 
+    # 与 Tauri 壳（desktop/src-tauri/src/main.rs install_dir）保持一致：
+    # MYBOOKS_APP_DIR 优先，否则用 MyBooks.exe 所在目录。
+    $installRoot = $appDir
+    if ($env:MYBOOKS_APP_DIR) {
+        $installRoot = Resolve-InputPath $env:MYBOOKS_APP_DIR
+    }
+    $defaultData = Join-Path $installRoot "data"
+    $defaultLibraryCandidate = Join-Path $installRoot "library"
+    if ($defaultLibraryCandidate.Length -lt 75) {
+        $defaultLibrary = $defaultLibraryCandidate
+    } else {
+        $defaultLibrary = Join-Path $env:USERPROFILE "MyBooks Library"
+    }
+
+    # desktop.json 按 Tauri identifier 存放，和安装目录无关。上游壳会给配置写
+    # installRoot：路径等于本安装默认值、或 installRoot 等于本安装时才会沿用，
+    # 否则视为上一个安装的配置并重建为 {app}\data / {app}\library。迁移脚本必须
+    # 用同一套判断，否则会把数据写到壳之后不会读取的旧目录。
+    $configUsable = $false
+    if ($desktopCfg) {
+        $cfgData = [string]$desktopCfg.dataDir
+        $cfgLibrary = [string]$desktopCfg.library
+        $cfgRoot = [string]$desktopCfg.installRoot
+        if ((Test-SamePath $cfgData $defaultData) -and
+            (Test-SamePath $cfgLibrary $defaultLibrary)) {
+            $configUsable = $true
+        } elseif (Test-SamePath $cfgRoot $installRoot) {
+            $configUsable = $true
+        } else {
+            Write-Log ("desktop.json 属于另一个安装（installRoot='{0}'，当前='{1}'），" -f $cfgRoot, $installRoot +
+                "忽略其中的数据/书库路径，按本安装默认路径迁移。") WARN
+        }
+    }
+
     if ($DataDir) {
         $targetData = Resolve-InputPath $DataDir
     } elseif ($env:MYBOOKS_DATA_DIR) {
         $targetData = Resolve-InputPath $env:MYBOOKS_DATA_DIR
-    } elseif ($desktopCfg -and $desktopCfg.dataDir) {
+    } elseif ($configUsable -and $desktopCfg.dataDir) {
         $targetData = Resolve-InputPath ([string]$desktopCfg.dataDir)
     } else {
-        $targetData = Join-Path $appDir "data"
+        $targetData = $defaultData
     }
     $targetData = [IO.Path]::GetFullPath($targetData)
 
@@ -589,15 +632,10 @@ function Invoke-Migration {
         $targetLibrary = Resolve-InputPath $LibraryDir
     } elseif ($env:MYBOOKS_LIBRARY) {
         $targetLibrary = Resolve-InputPath $env:MYBOOKS_LIBRARY
-    } elseif ($desktopCfg -and $desktopCfg.library) {
+    } elseif ($configUsable -and $desktopCfg.library) {
         $targetLibrary = Resolve-InputPath ([string]$desktopCfg.library)
     } else {
-        $candidate = Join-Path $appDir "library"
-        if ($candidate.Length -lt 75) {
-            $targetLibrary = $candidate
-        } else {
-            $targetLibrary = Join-Path $env:USERPROFILE "MyBooks Library"
-        }
+        $targetLibrary = $defaultLibrary
     }
     $targetLibrary = [IO.Path]::GetFullPath($targetLibrary)
 
