@@ -67,8 +67,10 @@ powershell -ExecutionPolicy Bypass -File .\migrate-from-wsl2.ps1
 |---|---|
 | `-Source <路径>` | 旧版安装目录、旧版 `data` 目录或 `data\books` 目录；默认自动检测 |
 | `-TargetAppDir <路径>` | 桌面版安装目录；默认从注册表/默认位置检测 |
-| `-DataDir <路径>` | 桌面版数据目录；默认读 `desktop.json` / `MYBOOKS_DATA_DIR` / `<安装目录>\data` |
-| `-LibraryDir <路径>` | 桌面版书库目录；默认读 `desktop.json` / `MYBOOKS_LIBRARY` / `<安装目录>\library` |
+| `-DataDir <路径>` | 桌面版数据目录；默认取 `MYBOOKS_DATA_DIR` > `desktop.json`（`installRoot` 属于本安装，或 `dataDir` 与 `library` 同时等于本安装默认值）> `<安装根>\data` |
+| `-LibraryDir <路径>` | 桌面版书库目录；默认取 `MYBOOKS_LIBRARY` > `desktop.json`（同上，`installRoot` 属于本安装，或两条路径同时等于默认值）> `<安装根>\library` |
+
+> `<安装根>` 与桌面端一致：`MYBOOKS_APP_DIR` 非空时用它，否则用安装目录。`MYBOOKS_APP_DIR` / `MYBOOKS_DATA_DIR` / `MYBOOKS_LIBRARY` **必须是绝对路径**，相对值会直接报错（脚本与桌面端的当前目录不一定相同）。书库路径过长时回退 `%USERPROFILE%\MyBooks Library`。
 | `-Force` | 目标 `data`/`library` 非空时，先改名备份为 `*.pre-migrate-<时间>` 再覆盖 |
 | `-DryRun` | 只打印计划，不写文件 |
 | `-IncludeTools` | 同时迁移外置工具目录（可能不可用） |
@@ -101,6 +103,7 @@ powershell -ExecutionPolicy Bypass -File .\migrate-from-wsl2.ps1
 ## 注意事项
 
 - **先退出桌面版**。迁移工具会检查 `MyBooks`、`mybooks-backend` 和桌面版自带的 `calibre-server`；自己另开的 Calibre content server 不受影响。
+- `MYBOOKS_APP_DIR` / `MYBOOKS_DATA_DIR` / `MYBOOKS_LIBRARY` 只接受绝对路径；相对值会直接报错（脚本与桌面端的当前目录不一定相同）。
 - 迁移工具默认会执行 `wsl --terminate MyBooksService`。如果旧版已经停止，加不加 `-NoWslStop` 都可以。
 - 目标目录已有内容且桌面版已经初始化过（存在 `settings\auto.py`）时，默认**拒绝覆盖**。确认要覆盖时加 `-Force`，工具会先改名备份，不会直接删除。目标非空但**没有** `auto.py` 时视为上次迁移中断，会自动备份后重试。
 - 书库路径在 Windows 上必须小于 75 个字符（calibre 的硬性限制）。路径过长时请用 `-LibraryDir` 指定更短的目录，并在启动桌面版前设置相同的 `MYBOOKS_LIBRARY`（或先完成迁移再启动）。

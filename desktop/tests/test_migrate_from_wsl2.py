@@ -87,8 +87,8 @@ def _make_old(root: Path, with_settings: bool = True, auto_content: str | None =
     return data
 
 
-def _make_target(root: Path) -> Path:
-    app = root / "target"
+def _make_target(root: Path, name: str = "target") -> Path:
+    app = root / name
     (app / "backend").mkdir(parents=True)
     (app / "MyBooks.exe").write_bytes(b"exe")
     (app / "backend" / "mybooks-backend.exe").write_bytes(b"exe")
@@ -114,6 +114,20 @@ def _run(
         cmd += ["-DataDir", str(app / "data"), "-LibraryDir", str(library)]
     cmd += list(extra)
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace", env=env)
+
+
+def _write_desktop_config(root: Path, cfg: dict) -> dict:
+    """写一份隔离的 desktop.json，并返回清掉 MYBOOKS_* 的干净环境。"""
+    appdata = root / "appdata"
+    config_dir = appdata / "top.mybooks.desktop"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "desktop.json").write_text(json.dumps(cfg), encoding="utf-8")
+    env = dict(os.environ)
+    env["APPDATA"] = str(appdata)
+    env.pop("MYBOOKS_APP_DIR", None)
+    env.pop("MYBOOKS_DATA_DIR", None)
+    env.pop("MYBOOKS_LIBRARY", None)
+    return env
 
 
 def test_dry_run_writes_nothing(tmp_path: Path, short_library: Path) -> None:
@@ -190,11 +204,14 @@ def test_reads_paths_from_desktop_json(tmp_path: Path, short_library: Path) -> N
         json.dumps({
             "dataDir": str(custom_data),
             "library": str(short_library),
+            # 同一安装目录下的自定义路径：Tauri 壳按 installRoot 判定为可用
+            "installRoot": str(app),
         }),
         encoding="utf-8",
     )
     env = dict(os.environ)
     env["APPDATA"] = str(appdata)
+    env.pop("MYBOOKS_APP_DIR", None)
     env.pop("MYBOOKS_DATA_DIR", None)
     env.pop("MYBOOKS_LIBRARY", None)
 
@@ -204,6 +221,128 @@ def test_reads_paths_from_desktop_json(tmp_path: Path, short_library: Path) -> N
     assert (short_library / "metadata.db").is_file()
     assert (custom_data / "calibre-webserver.db").is_file()
     assert not (app / "data" / "calibre-webserver.db").exists()
+
+
+def test_ignores_config_from_other_install(short_library: Path) -> None:
+    root = short_library.parent
+    data = _make_old(root)
+    # 用单字符目录名尽量缩短路径；默认书库要求 < 75 字符
+    app = _make_target(root, "a")
+    if len(str(app / "library")) >= 75:
+        pytest.skip("临时路径过长，默认书库会回退到用户目录")
+    appdata = root / "appdata"
+    config_dir = appdata / "top.mybooks.desktop"
+    config_dir.mkdir(parents=True)
+    old_data = root / "old-desktop-data"
+    old_lib = root / "old-desktop-lib"
+    (config_dir / "desktop.json").write_text(
+        json.dumps({
+            "dataDir": str(old_data),
+            "library": str(old_lib),
+            "installRoot": str(root / "other-install"),
+        }),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["APPDATA"] = str(appdata)
+    env.pop("MYBOOKS_APP_DIR", None)
+    env.pop("MYBOOKS_DATA_DIR", None)
+    env.pop("MYBOOKS_LIBRARY", None)
+
+    proc = _run(app, data, short_library, env=env, pin_paths=False)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # 配置属于另一个安装：与 Tauri 壳一致，按本安装默认路径迁移
+    assert (app / "data" / "calibre-webserver.db").is_file()
+    assert (app / "library" / "metadata.db").is_file()
+    assert not old_data.exists()
+    assert not old_lib.exists()
+
+
+def test_legacy_config_with_custom_paths_falls_back_to_defaults(short_library: Path) -> None:
+    root = short_library.parent
+    data = _make_old(root)
+    app = _make_target(root, "a")
+    if len(str(app / "library")) >= 75:
+        pytest.skip("临时路径过长，默认书库会回退到用户目录")
+    legacy_data = root / "legacy-data"
+    legacy_lib = root / "legacy-lib"
+    # 没有 installRoot 的旧配置：路径不等于本安装默认值，应被忽略
+    env = _write_desktop_config(root, {
+        "dataDir": str(legacy_data),
+        "library": str(legacy_lib),
+    })
+
+    proc = _run(app, data, short_library, env=env, pin_paths=False)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (app / "data" / "calibre-webserver.db").is_file()
+    assert (app / "library" / "metadata.db").is_file()
+    assert not legacy_data.exists()
+    assert not legacy_lib.exists()
+
+
+def test_env_overrides_take_precedence(short_library: Path) -> None:
+    root = short_library.parent
+    data = _make_old(root)
+    app = _make_target(root, "a")
+    if len(str(app / "library")) >= 75:
+        pytest.skip("临时路径过长，默认书库会回退到用户目录")
+    env = _write_desktop_config(root, {
+        "dataDir": str(root / "other-data"),
+        "library": str(root / "other-lib"),
+        "installRoot": str(root / "other-install"),
+    })
+    env_data = root / "env-data"
+    env["MYBOOKS_DATA_DIR"] = str(env_data)
+
+    proc = _run(app, data, short_library, env=env, pin_paths=False)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (env_data / "calibre-webserver.db").is_file()
+    assert (app / "library" / "metadata.db").is_file()
+    assert not (root / "other-data").exists()
+
+
+def test_relative_env_override_is_rejected(short_library: Path) -> None:
+    root = short_library.parent
+    data = _make_old(root)
+    app = _make_target(root, "a")
+    env = _write_desktop_config(root, {
+        "dataDir": str(root / "d"),
+        "library": str(root / "l"),
+    })
+    env["MYBOOKS_DATA_DIR"] = "relative\\data"
+
+    proc = _run(app, data, short_library, env=env, pin_paths=False)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert not (app / "data").exists()
+
+
+def test_bom_config_falls_back_to_defaults(short_library: Path) -> None:
+    root = short_library.parent
+    data = _make_old(root)
+    app = _make_target(root, "a")
+    if len(str(app / "library")) >= 75:
+        pytest.skip("临时路径过长，默认书库会回退到用户目录")
+    appdata = root / "appdata"
+    config_dir = appdata / "top.mybooks.desktop"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {"dataDir": str(root / "bom-data"), "library": str(root / "bom-lib")}
+    (config_dir / "desktop.json").write_bytes(
+        b"\xef\xbb\xbf" + json.dumps(cfg).encode("utf-8"))
+    env = dict(os.environ)
+    env["APPDATA"] = str(appdata)
+    env.pop("MYBOOKS_APP_DIR", None)
+    env.pop("MYBOOKS_DATA_DIR", None)
+    env.pop("MYBOOKS_LIBRARY", None)
+
+    proc = _run(app, data, short_library, env=env, pin_paths=False)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (app / "data" / "calibre-webserver.db").is_file()
+    assert not (root / "bom-data").exists()
 
 
 def test_rewrites_auto_site_language(tmp_path: Path, short_library: Path) -> None:
