@@ -5,8 +5,11 @@ A 区纯函数 + SortKey/SortKeyGenerator 语义 + 门面行为。
 涉及真实 calibre-server 的冒烟见 test_shim_smoke.py（有夹具库才跑）。
 """
 import datetime
+import json
 import os
+import sqlite3
 import sys
+import urllib.error
 
 import pytest
 
@@ -21,6 +24,10 @@ from calibre.utils.filenames import ascii_filename, ascii_text  # noqa: E402
 from calibre.utils.icu import sort_key  # noqa: E402
 from calibre.utils.localization import get_udc, lang_as_iso639_1  # noqa: E402
 from calibre.utils.xmlparse import prepare_string_for_xml  # noqa: E402
+from calibre._shim.channel import (  # noqa: E402
+    Channel, ChannelError, TAIL_FIELD_NAMES,
+)
+from calibre._shim.fieldmeta import FieldMetadata  # noqa: E402
 
 
 # ---------- A 区纯函数 ----------
@@ -191,3 +198,678 @@ def test_sort_key_compare_desc_ties():
     c = SortKey([1], (3,))
     assert b < a  # 降序：大值在前
     assert not (a < c) and not (c < a)  # 相等
+
+
+# ---------- 字段布局回退 / 多值列 / ajax 分页（离线桩） ----------
+
+class _FakeChannel(Channel):
+    """离线桩：不碰文件系统 / calibre，只提供布局计算所需的 sql / prefs。"""
+
+    def __init__(self, prefs=None, columns=(), has_pages=False):
+        # 故意不调用 super().__init__：避免 calibre bin 探测与目录副作用
+        self._prefs = dict(prefs) if prefs is not None else None
+        # [(id, label, name, datatype, is_multiple, display-json, editable)]
+        self._columns = list(columns)
+        self._has_pages = has_pages
+        self._db_labels_cache = None
+        self._custom_cols = None
+        self._custom_cols_key = None
+
+    def field_meta_all(self):
+        return dict(self._prefs or {})
+
+    def db_mtime(self):
+        return 1.0
+
+    def sql(self, query, args=()):
+        if query.startswith("SELECT label FROM custom_columns"):
+            return [(col[1],) for col in self._columns]
+        if "FROM custom_columns" in query:
+            return list(self._columns)
+        if "sqlite_master" in query:
+            return []
+        raise AssertionError("unexpected SQL: %s" % query)
+
+
+def _ten_columns_with_series():
+    cols = [(i + 1, "a%d" % i, "A%d" % i, "text", 0, "{}", 1)
+            for i in range(9)]
+    cols.append((10, "myseries", "My Series", "series", 0, "{}", 1))
+    return cols
+
+
+def test_field_map_fallback_dynamic_tail():
+    """P1-1：无 prefs 时尾部 4 槽必须动态跟在自定义列之后（不能固定 31-34）。"""
+    ch = _FakeChannel(columns=_ten_columns_with_series())
+    fm = ch.custom_field_meta()
+    fmap = ch.field_map()
+    # 10 列：22..31，myseries_index=32；尾部 = 33..36
+    assert fmap[1] == 22
+    assert fmap[10] == 31
+    assert fmap["10_index"] == fm["#myseries_index"]["rec_index"] == 32
+    tails = {name: fmap[name] for name in TAIL_FIELD_NAMES}
+    assert tails == {"ondevice": 33, "marked": 34,
+                     "series_sort": 35, "in_tag_browser": 36}
+    custom_recs = {m["rec_index"] for m in fm.values()}
+    assert not (custom_recs & set(tails.values()))
+    assert max(tails.values()) == max(custom_recs) + 4
+    # FieldMetadata 尾部同样来自动态布局（不是 _std_fm_gen 的 31-34）
+    meta = FieldMetadata(ch.effective_field_meta())
+    assert [meta[n]["rec_index"] for n in TAIL_FIELD_NAMES] == [33, 34, 35, 36]
+    assert meta["#myseries_index"]["rec_index"] == 32
+
+
+def test_stale_prefs_falls_back_to_custom_columns():
+    """P1-1 要求 4：prefs 与 custom_columns 不一致时整体弃用 prefs 布局。"""
+    stale = {
+        "id": {"rec_index": 0, "is_custom": False},
+        "#old": {"rec_index": 22, "is_custom": True, "colnum": 99,
+                 "datatype": "text", "is_multiple": {}},
+        "ondevice": {"rec_index": 23, "is_custom": False},
+    }
+    ch = _FakeChannel(prefs=stale, columns=_ten_columns_with_series())
+    assert not ch._prefs_layout_valid(stale)
+    fm = ch.custom_field_meta()
+    assert "#old" not in fm and "#myseries" in fm
+    fmap = ch.field_map()
+    assert 99 not in fmap  # 过期布局的 colnum 不得混入
+    assert fmap["10_index"] == fm["#myseries_index"]["rec_index"]
+    custom_recs = {m["rec_index"] for m in fm.values()}
+    assert fmap["ondevice"] == max(custom_recs) + 1
+    assert fmap["in_tag_browser"] == max(custom_recs) + 4
+
+
+def test_valid_prefs_layout_used_verbatim():
+    """prefs 正常路径行为不变：rec_index 原样采用（含随意尾部槽位）。"""
+    prefs = {
+        "id": {"rec_index": 0, "is_custom": False},
+        "#a0": {"rec_index": 22, "is_custom": True, "colnum": 1,
+                "datatype": "text", "is_multiple": {}},
+        "ondevice": {"rec_index": 99, "is_custom": False},
+    }
+    cols = [(1, "a0", "A0", "text", 0, "{}", 1)]
+    ch = _FakeChannel(prefs=prefs, columns=cols)
+    assert ch._prefs_layout_valid(prefs)
+    fmap = ch.field_map()
+    assert fmap[1] == 22
+    assert fmap["ondevice"] == 99
+    assert ch.effective_field_meta() is not None
+    assert ch.effective_field_meta()["ondevice"]["rec_index"] == 99
+
+
+def test_valid_prefs_missing_tail_is_patched():
+    """P2-4：prefs 有效但缺尾部 4 槽 → 用动态回退布局补齐，不与自定义列撞槽。"""
+    prefs = {
+        "id": {"rec_index": 0, "is_custom": False},
+        "#a0": {"rec_index": 22, "is_custom": True, "colnum": 1,
+                "datatype": "text", "is_multiple": {}},
+    }
+    cols = [(1, "a0", "A0", "text", 0, "{}", 1)]
+    ch = _FakeChannel(prefs=prefs, columns=cols)
+    fm = FieldMetadata(ch.effective_field_meta())
+    tails = [fm[name]["rec_index"] for name in TAIL_FIELD_NAMES]
+    assert tails == [23, 24, 25, 26]  # 自定义列 22 之后连续 4 槽
+    fmap = ch.field_map()
+    assert [fmap[name] for name in TAIL_FIELD_NAMES] == tails
+    assert fmap[1] == 22
+
+
+def test_valid_prefs_tail_conflict_replaced():
+    """P2-4：prefs 尾部 rec 与自定义列撞槽 → 尾部整体后移（不覆盖列值）。"""
+    cols = [(i + 1, "a%d" % i, "A%d" % i, "text", 0, "{}", 1)
+            for i in range(10)]
+    prefs = {"id": {"rec_index": 0, "is_custom": False}}
+    for i, col in enumerate(cols):
+        prefs["#a%d" % i] = {"rec_index": 22 + i, "is_custom": True,
+                             "colnum": col[0], "datatype": "text",
+                             "is_multiple": {}}
+    # 自定义列占 22..31；prefs 尾部却写 31..34（31 撞槽）
+    prefs["ondevice"] = {"rec_index": 31, "is_custom": False}
+    prefs["marked"] = {"rec_index": 32, "is_custom": False}
+    prefs["series_sort"] = {"rec_index": 33, "is_custom": False}
+    prefs["in_tag_browser"] = {"rec_index": 34, "is_custom": False}
+    ch = _FakeChannel(prefs=prefs, columns=cols)
+    assert ch._prefs_layout_valid(prefs)
+    fm = FieldMetadata(ch.effective_field_meta())
+    tails = {name: fm[name]["rec_index"] for name in TAIL_FIELD_NAMES}
+    custom_recs = {prefs["#a%d" % i]["rec_index"] for i in range(10)}
+    assert not (custom_recs & set(tails.values()))
+    assert sorted(tails.values()) == [32, 33, 34, 35]
+    fmap = ch.field_map()
+    assert [fmap[name] for name in TAIL_FIELD_NAMES] == \
+        [tails[name] for name in TAIL_FIELD_NAMES]
+
+
+def test_field_for_multi_value_keeps_pipe_in_values():
+    """M1：多值自定义列 field_for/all_field_for 直接读链接表值（不回拆行内串）。
+
+    真值：链接表值 `['a|b', 'c']` 的 field_for → ('a|b', 'c')；行内是
+    "a|b|c"，从行串回拆会变 ('a','b','c')（错误）。
+    """
+    class _Ch:
+        write_seq = 0
+
+        def __init__(self):
+            self.calls = []
+
+        def db_mtime(self):
+            return 1.0
+
+        def field_map(self):
+            return {"id": 0}
+
+        def build_rows(self):
+            row = [None] * 23
+            row[0], row[22] = 1, "a|b|c"
+            return [row]
+
+        def _custom_col_values(self, colnum):
+            self.calls.append(int(colnum))
+            return {1: ["a|b", "c"]}
+
+    ch = _Ch()
+    cache = _make_cache(ch)
+    cache._fm = FieldMetadata({
+        "#mult": {"is_custom": True, "colnum": 7, "datatype": "text",
+                  "rec_index": 22, "label": "mult",
+                  "is_multiple": {"cache_to_list": "|", "ui_to_list": ",",
+                                  "list_to_ui": ", "}},
+    })
+    assert cache.field_for("#mult", 1) == ("a|b", "c")
+    assert cache.all_field_for("#mult") == {1: ("a|b", "c")}
+    assert ch.calls.count(7) == 2
+    # 无值 → 空 tuple
+    ch2 = _Ch()
+    ch2._custom_col_values = lambda colnum: {}
+    cache2 = _make_cache(ch2)
+    cache2._fm = cache._fm
+    cache2._rows = [[1] + [None] * 22]
+    cache2._rows_mtime, cache2._rows_seq = 1.0, 0
+    assert cache2.field_for("#mult", 1) == ()
+
+
+def test_pages_field_from_prefs():
+    """P2-11：calibre 9.x 的 pages 标准字段进入 FieldMetadata/field_map。"""
+    prefs = {
+        "id": {"rec_index": 0, "is_custom": False},
+        "pages": {"rec_index": 22, "is_custom": False, "kind": "field",
+                  "datatype": "int", "is_multiple": {}},
+        "#a0": {"rec_index": 23, "is_custom": True, "colnum": 1,
+                "datatype": "text", "is_multiple": {}},
+    }
+    cols = [(1, "a0", "A0", "text", 0, "{}", 1)]
+    ch = _FakeChannel(prefs=prefs, columns=cols, has_pages=True)
+    fm = FieldMetadata(ch.effective_field_meta())
+    assert "pages" in fm and fm["pages"]["rec_index"] == 22
+    assert ch.field_map()["pages"] == 22
+    # FieldMetadata.get('pages') 不 KeyError（field_for 的守卫依赖它）
+    assert fm.get("pages") is not None
+    # 无 prefs（9.x 升级库）时回退布局同样收录 pages
+    ch2 = _FakeChannel(prefs=None, columns=[], has_pages=True)
+    fm2 = FieldMetadata(ch2.effective_field_meta())
+    assert "pages" in fm2 and fm2["pages"]["rec_index"] == 22
+    assert ch2.field_map()["pages"] == 22
+    # pages 占 22 → 首个自定义列从 23 开始，尾部从 27 开始
+    fmap2 = ch2.field_map()
+    assert [fmap2[n] for n in TAIL_FIELD_NAMES] == [23, 24, 25, 26]
+
+
+def test_custom_col_values_scalar_and_list_shapes():
+    """M6：多值列返回 {book: [values]}，单值列返回 {book: value}（不分配 list）。"""
+    ch = object.__new__(Channel)
+    ch.write_seq = 0
+    ch.db_mtime = lambda: 1.0
+    ch._custom_cols = {
+        "single": {"colnum": 5, "datatype": "int", "is_multiple": False,
+                   "normalized": False},
+        "multi": {"colnum": 6, "datatype": "text", "is_multiple": True,
+                  "normalized": True},
+    }
+    ch._custom_cols_key = 1.0
+
+    def sql(query, args=()):
+        if query.startswith("PRAGMA table_info(custom_column_5)"):
+            return [(0, "id"), (1, "book"), (2, "value")]
+        if query.startswith("SELECT book, value FROM custom_column_5"):
+            return [(1, 7), (2, 8)]
+        if query.startswith("PRAGMA table_info(custom_column_6)"):
+            return [(0, "id"), (1, "value")]
+        if query.startswith("PRAGMA table_info(books_custom_column_6_link)"):
+            return [(0, "id"), (1, "book"), (2, "value"), (3, "extra")]
+        if "books_custom_column_6_link" in query:
+            return [(1, "a|b", None), (1, "c", None), (2, "x", 3.5)]
+        return []
+
+    ch.sql = sql
+    assert Channel._custom_col_values(ch, 5) == {1: 7, 2: 8}
+    assert Channel._custom_col_values(ch, 6) == {1: ["a|b", "c"], 2: ["x"]}
+    # 缓存：同 (mtime, write_seq) 不重复查
+    assert Channel._custom_col_values(ch, 6) == {1: ["a|b", "c"], 2: ["x"]}
+    assert Channel._custom_col_extra(ch, 6) == {2: 3.5}
+
+    # sqlite3.Error（不只 OperationalError）降级空，不抛出
+    ch2 = object.__new__(Channel)
+    ch2.write_seq = 0
+    ch2.db_mtime = lambda: 1.0
+    ch2._custom_cols = {}
+    ch2._custom_cols_key = 1.0
+
+    def boom(query, args=()):
+        raise sqlite3.DatabaseError("disk image is malformed")
+
+    ch2.sql = boom
+    assert Channel._custom_col_values(ch2, 9) == {}
+
+
+def test_rating_to_stars():
+    from calibre.ebooks.metadata import rating_to_stars
+
+    assert rating_to_stars(None) == ""
+    assert rating_to_stars(0) == ""
+    assert rating_to_stars(8) == "\u2605" * 4
+    assert rating_to_stars(7) == "\u2605" * 3
+    assert rating_to_stars(7, allow_half_stars=True) == \
+        "\u2605" * 3 + "\u2be8"  # 真值 7.6 半星字符 U+2BE8
+    assert rating_to_stars(42) == "\u2605" * 5  # 上限 10
+
+
+def test_custom_is_multiple_mapping():
+    """P1-2：custom_columns 多值 → field_metadata.is_multiple 真值口径。"""
+    f = Channel._custom_is_multiple
+    assert f("text", False, {}) == {}
+    assert f("text", True, {}) == {"cache_to_list": "|",
+                                   "ui_to_list": ",",
+                                   "list_to_ui": ", "}
+    assert f("text", True, {"is_names": True}) == {
+        "cache_to_list": "|", "ui_to_list": "&", "list_to_ui": " & "}
+    assert f("composite", True, {}) == {"cache_to_list": ",",
+                                        "ui_to_list": ",",
+                                        "list_to_ui": ", "}
+
+
+def _ajax_channel(tmp_path):
+    return Channel(str(tmp_path / "lib"))
+
+
+def test_ajax_search_page_failure_raises(monkeypatch, tmp_path):
+    """P2-2：首页 1000 条、第二页 HTTPError 时必须抛 ChannelError。"""
+    ch = _ajax_channel(tmp_path)
+    calls = {"n": 0}
+
+    def fake(path, timeout=20):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 200, json.dumps(
+                {"book_ids": list(range(1000)), "total_num": 1500}
+            ).encode("utf-8")
+        raise urllib.error.HTTPError(
+            "http://127.0.0.1", 500, "boom", None, None)
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    with pytest.raises(ChannelError) as ei:
+        ch.ajax_search("title:x")
+    msg = str(ei.value)
+    assert "500" in msg
+    assert "offset=1000" in msg
+
+
+def test_ajax_search_non_200_raises(monkeypatch, tmp_path):
+    ch = _ajax_channel(tmp_path)
+
+    def fake(path, timeout=20):
+        return 503, b""
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    with pytest.raises(ChannelError):
+        ch.ajax_search("title:x")
+
+
+def test_ajax_search_total_num_complete(monkeypatch, tmp_path):
+    """有 total_num 时取满才结束（单页 3/3）。"""
+    ch = _ajax_channel(tmp_path)
+
+    def fake(path, timeout=20):
+        assert "offset=0" in path and "num=1000" in path
+        return 200, json.dumps(
+            {"book_ids": [1, 2, 3], "total_num": 3}).encode("utf-8")
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    assert ch.ajax_search("x") == [1, 2, 3]
+
+
+def test_ajax_search_early_empty_page_raises(monkeypatch, tmp_path):
+    """total_num 声明 1500，第二页空 → 抛错（不死循环、不返回半截）。"""
+    ch = _ajax_channel(tmp_path)
+    calls = {"n": 0}
+
+    def fake(path, timeout=20):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 200, json.dumps(
+                {"book_ids": list(range(1000)), "total_num": 1500}
+            ).encode("utf-8")
+        return 200, json.dumps(
+            {"book_ids": [], "total_num": 1500}).encode("utf-8")
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    with pytest.raises(ChannelError) as ei:
+        ch.ajax_search("x")
+    assert "提前结束" in str(ei.value)
+
+
+def test_ajax_search_legacy_list_short_page(monkeypatch, tmp_path):
+    """旧返回（裸 list）没有 total_num：本页不足 page_size 即结束。"""
+    ch = _ajax_channel(tmp_path)
+
+    def fake(path, timeout=20):
+        return 200, json.dumps([7, 8, 9]).encode("utf-8")
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    assert ch.ajax_search("x") == [7, 8, 9]
+
+
+def test_ajax_search_unmatchable_expression_is_empty(monkeypatch, tmp_path):
+    """可解析但无匹配（foo:::bar）：真值 200 + 空结果（不报错）。"""
+    ch = _ajax_channel(tmp_path)
+
+    def fake(path, timeout=20):
+        return 200, json.dumps(
+            {"book_ids": [], "total_num": 0}).encode("utf-8")
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    assert ch.ajax_search("foo:::bar") == []
+
+
+def test_ajax_search_syntax_error_raises(monkeypatch, tmp_path):
+    """语法错误（`(` / `a and`）：真值 server HTTP 500 → ChannelError（P2-7）。"""
+    ch = _ajax_channel(tmp_path)
+
+    def fake(path, timeout=20):
+        raise urllib.error.HTTPError(
+            "http://127.0.0.1", 500, "ParseException", None, None)
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    for query in ("(", "a and"):
+        with pytest.raises(ChannelError) as ei:
+            ch.ajax_search(query)
+        assert "500" in str(ei.value)
+
+
+def test_ajax_search_connection_error_wrapped(monkeypatch, tmp_path):
+    """urllib.error.URLError（连接失败）必须包成 ChannelError（P2-7）。"""
+    ch = _ajax_channel(tmp_path)
+
+    def fake(path, timeout=20):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    with pytest.raises(ChannelError) as ei:
+        ch.ajax_search("title:x")
+    assert "连接失败" in str(ei.value)
+
+
+def test_ajax_search_duplicate_ids_raise(monkeypatch, tmp_path):
+    """服务器返回重复 id：ids[:total] 会静默少书 → 显式 ChannelError（P2-7）。"""
+    ch = _ajax_channel(tmp_path)
+
+    def fake(path, timeout=20):
+        return 200, json.dumps(
+            {"book_ids": [1, 1, 2], "total_num": 3}).encode("utf-8")
+
+    monkeypatch.setattr(ch, "http_raw", fake)
+    with pytest.raises(ChannelError) as ei:
+        ch.ajax_search("x")
+    assert "重复" in str(ei.value)
+
+
+# ---------- P2-8 get_id_map / P2-6 Cache.search / P2-7 search_getting_ids ----------
+# 真值对照（WSL calibre 7.6 实测）：
+# - get_id_map 返回 {item_id: name}（不是 {book_id: value}）；title 特例是
+#   {book_id: title}；formats/identifiers 恒 {}；其余字段 ValueError；未知 KeyError。
+# - Cache.search(query, restriction, virtual_fields, book_ids) 用 AND 组合。
+# - View.search_getting_ids 返回 list（data 行序），q 空 = restriction，全空=全部。
+
+def _id_map_meta():
+    return {
+        "#comp": {"is_custom": True, "colnum": 1, "datatype": "composite",
+                  "rec_index": 22, "is_multiple": {}, "label": "comp"},
+        "#cseries": {"is_custom": True, "colnum": 2, "datatype": "series",
+                     "rec_index": 23, "is_multiple": {}, "label": "cseries"},
+        "#wc": {"is_custom": True, "colnum": 3, "datatype": "int",
+                "rec_index": 24, "is_multiple": {}, "label": "wc"},
+        "#mult": {"is_custom": True, "colnum": 4, "datatype": "text",
+                  "rec_index": 25, "label": "mult",
+                  "is_multiple": {"cache_to_list": "|", "ui_to_list": ",",
+                                  "list_to_ui": ", "}},
+        "#crating": {"is_custom": True, "colnum": 5, "datatype": "rating",
+                     "rec_index": 26, "is_multiple": {}, "label": "crating"},
+        "#cseries_index": {"is_custom": False, "colnum": None,
+                           "datatype": "float", "rec_index": 27,
+                           "label": "cseries_index"},
+    }
+
+
+class _MetaChannel:
+    """假 Channel：get_id_map/search 所需的 sql/元数据面（不碰文件系统）。"""
+
+    library = os.path.join(os.environ.get("TEMP", "/tmp"), "shim-fake-lib")
+
+    def __init__(self, meta=None, sql_rows=None, tables=None, ajax_ids=None):
+        self._meta = dict(meta or {})
+        self._sql_rows = dict(sql_rows or {})
+        self._tables = dict(tables or {})
+        self._ajax_ids = list(ajax_ids or [])
+        self.ajax_queries = []
+        self.ensure_calls = 0
+        self.write_seq = 0
+        self.comp_values = {}
+
+    def effective_field_meta(self):
+        return dict(self._meta)
+
+    def db_mtime(self):
+        return 1.0
+
+    def custom_field_meta(self):
+        return {k: v for k, v in self._meta.items()
+                if str(k).startswith("#") and v.get("colnum") is not None}
+
+    def custom_col_tables(self, colnum):
+        return self._tables.get(int(colnum), (False, True))
+
+    def field_map(self):
+        return {"id": 0}
+
+    def sql(self, query, args=()):
+        for prefix, rows in self._sql_rows.items():
+            if query.startswith(prefix):
+                return list(rows)
+        return []
+
+    def ensure_server(self):
+        self.ensure_calls += 1
+
+    def ajax_search(self, query):
+        self.ajax_queries.append(query)
+        return list(self._ajax_ids)
+
+    def composite_values(self, names, book_ids=None):
+        return {str(n): dict(self.comp_values) for n in names}
+
+
+def _make_cache(ch):
+    from calibre.db.cache import Cache
+
+    cache = object.__new__(Cache)
+    cache._ch = ch
+    cache._fm = None
+    cache._rows = None
+    cache._rows_mtime = -1.0
+    cache._rows_seq = -1
+    return cache
+
+
+def _id_map_sql():
+    return {
+        "SELECT id, title FROM books": [(1, "ProbeOne"), (2, "ProbeTwo")],
+        "SELECT id, name FROM authors": [(5, "Jia")],
+        "SELECT id, name FROM tags": [(6, "scifi")],
+        "SELECT id, name FROM series": [(7, "StdSeries")],
+        "SELECT id, name FROM publishers": [],
+        "SELECT id, lang_code FROM languages": [(8, "zho")],
+        "SELECT id, rating FROM ratings": [(9, 0), (10, 8)],
+        "SELECT id, value FROM custom_column_2": [(11, "CS")],
+        "SELECT id, value FROM custom_column_4": [(12, "jia"), (13, "yi")],
+        "SELECT id, value FROM custom_column_5": [(14, 6), (15, 8)],
+    }
+
+
+def test_get_id_map_standard_fields():
+    ch = _MetaChannel(_id_map_meta(), sql_rows=_id_map_sql(),
+                      tables={2: (False, True), 3: (True, True),
+                              4: (False, True)})
+    cache = _make_cache(ch)
+    # title 特例：{book_id: title}（scan_service.py:170 / books_with_same_title）
+    assert cache.get_id_map("title") == {1: "ProbeOne", 2: "ProbeTwo"}
+    # formats/identifiers 的 read_id_maps 为空 → 恒 {}
+    assert cache.get_id_map("formats") == {}
+    assert cache.get_id_map("identifiers") == {}
+    # many-one/many-many：key 是 item id（不是 book id）
+    assert cache.get_id_map("authors") == {5: "Jia"}
+    assert cache.get_id_map("tags") == {6: "scifi"}
+    assert 1 not in cache.get_id_map("tags")
+    assert cache.get_id_map("series") == {7: "StdSeries"}
+    assert cache.get_id_map("publisher") == {}
+    assert cache.get_id_map("languages") == {8: "zho"}
+    # RatingTable 剔除 rating=0
+    assert cache.get_id_map("rating") == {10: 8}
+
+
+def test_get_id_map_custom_columns():
+    ch = _MetaChannel(_id_map_meta(), sql_rows=_id_map_sql(),
+                      tables={2: (False, True), 3: (True, True),
+                              4: (False, True), 5: (False, True)})
+    cache = _make_cache(ch)
+    assert cache.get_id_map("#cseries") == {11: "CS"}
+    assert cache.get_id_map("#mult") == {12: "jia", 13: "yi"}
+    # 自定义 rating 列（normalized → 链接型）也有 id_map（P2-1）
+    assert cache.get_id_map("#crating") == {14: 6, 15: 8}
+
+
+def test_get_id_map_errors():
+    ch = _MetaChannel(_id_map_meta(), sql_rows=_id_map_sql(),
+                      tables={2: (False, True), 3: (True, True),
+                              4: (False, True), 5: (False, True)})
+    cache = _make_cache(ch)
+    for field in ("comments", "#comp", "#wc", "#cseries_index"):
+        with pytest.raises(ValueError) as ei:
+            cache.get_id_map(field)
+        assert "is not a many-one or many-many field" in str(ei.value)
+    # 真值异常分类（7.6 实测）：这些字段 KeyError（不是 ValueError，P2-3）
+    for field in ("au_map", "id", "marked", "in_tag_browser", "series_sort"):
+        with pytest.raises(KeyError):
+            cache.get_id_map(field)
+    with pytest.raises(KeyError):
+        cache.get_id_map("nope")
+
+
+def test_get_id_map_title_cached_by_write_seq():
+    """title 映射按 (mtime, write_seq) 缓存，批量判重不重复全表扫描（P2-10）。"""
+    ch = _MetaChannel(_id_map_meta(), sql_rows=_id_map_sql(),
+                      tables={2: (False, True), 3: (True, True),
+                              4: (False, True), 5: (False, True)})
+    cache = _make_cache(ch)
+    first = cache.get_id_map("title")
+    assert first == {1: "ProbeOne", 2: "ProbeTwo"}
+    first[1] = "mutated"  # 返回拷贝：外部不能污染缓存
+    assert cache.get_id_map("title") == {1: "ProbeOne", 2: "ProbeTwo"}
+    ch.write_seq += 1
+    assert cache.get_id_map("title") == {1: "ProbeOne", 2: "ProbeTwo"}
+
+
+def test_author_pipe_normalized_for_comma_names():
+    """作者名内逗号：DB 存 "Doe| Jane"，真值是 "Doe, Jane"（7.6 实测）。
+
+    get_id_map/all_field_names/get_item_id 三处必须统一还原，否则
+    mybooks 作者页（get_item_id）恒空、WebDAV 作者目录名带 "|"。
+    """
+    sql = dict(_id_map_sql())
+    sql["SELECT id, name FROM authors"] = [(2, "Doe| Jane")]
+    sql["SELECT name FROM authors"] = [("Doe| Jane",)]
+    ch = _MetaChannel(_id_map_meta(), sql_rows=sql,
+                      tables={2: (False, True), 3: (True, True),
+                              4: (False, True), 5: (False, True)})
+    cache = _make_cache(ch)
+    assert cache.get_id_map("authors") == {2: "Doe, Jane"}
+    assert cache.all_field_names("authors") == frozenset({"Doe, Jane"})
+    assert cache.get_item_id("authors", "Doe, Jane") == 2
+    assert cache.get_item_id("authors", "Doe| Jane") is None
+
+
+def test_search_combines_query_and_restriction():
+    ch = _MetaChannel(
+        sql_rows={"SELECT id FROM books": [(1,), (2,), (3,)]},
+        ajax_ids=[1, 2, 3])
+    cache = _make_cache(ch)
+    assert cache.search("tag:scifi", restriction="author:Jia") == {1, 2, 3}
+    assert ch.ajax_queries[-1] == "(author:Jia) and (tag:scifi)"
+    # query 空 → 只用 restriction
+    assert cache.search("", restriction="tag:scifi") == {1, 2, 3}
+    assert ch.ajax_queries[-1] == "tag:scifi"
+    # 两者空 → 全部 id，且不触发服务器
+    calls = len(ch.ajax_queries)
+    assert cache.search("  ") == {1, 2, 3}
+    assert len(ch.ajax_queries) == calls
+    # book_ids 交集
+    assert cache.search("tag:scifi", book_ids={2, 3}) == {2, 3}
+    assert ch.ajax_queries[-1] == "tag:scifi"
+    assert cache.search("tag:scifi", restriction="author:Jia",
+                        book_ids={1}) == {1}
+    assert ch.ajax_queries[-1] == "(author:Jia) and (tag:scifi)"
+    assert cache.search("tag:scifi", book_ids={9}) == set()
+    # virtual_fields 接受并忽略（shim 无 ondevice/marked 虚拟字段）
+    assert cache.search("tag:scifi", virtual_fields={"ondevice": object()}) \
+        == {1, 2, 3}
+    assert isinstance(cache.search("tag:scifi"), set)
+
+
+def test_search_empty_does_not_need_server():
+    ch = _MetaChannel(sql_rows={"SELECT id FROM books": [(1,), (2,)]})
+    cache = _make_cache(ch)
+    assert cache.search("") == {1, 2}
+    assert ch.ensure_calls == 0
+    assert ch.ajax_queries == []
+
+
+def test_search_getting_ids_row_order_and_list():
+    """真值顺序是 View._map（默认 id 升序；db.sort() 后当前排序），非 data 行序。"""
+    from calibre.db.legacy import LibraryDatabase
+
+    calls = []
+
+    def fake_search(query, restriction=""):
+        calls.append((query, restriction))
+        return {3, 1}
+
+    class _Data:
+        _rows = [[3], [1], [2]]
+
+        def _ensure_rows(self):
+            pass
+
+    lib = object.__new__(LibraryDatabase)
+    lib.channel = _MetaChannel()
+    lib.channel.field_map = lambda: {"id": 0}
+    lib.data = _Data()
+    lib._cache = type("_C", (), {"search": staticmethod(fake_search)})()
+    # restriction + query：委托 Cache.search，结果按当前行序（View._map）返回 list
+    assert LibraryDatabase.search_getting_ids(
+        lib, "tag:x", "author:Y") == [3, 1]
+    assert calls == [("tag:x", "author:Y")]
+    # q 与 restriction 都空 → 全部 id（当前行序），不触发搜索
+    calls.clear()
+    assert LibraryDatabase.search_getting_ids(lib, "", "") == [3, 1, 2]
+    assert calls == []
+    # 只有 restriction 时 q 传空串给 Cache.search（Cache 内部只用 restriction）
+    assert LibraryDatabase.search_getting_ids(lib, "", "tag:y") == [3, 1]
+    assert calls == [("", "tag:y")]
