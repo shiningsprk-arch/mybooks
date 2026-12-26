@@ -2256,6 +2256,12 @@ export default {
     border-bottom: none !important;
   }
 
+  /* 隐藏 Vuetify 4 原生移动端表头（排序/全选）与逐条堆叠行，仅保留卡片列表 */
+  .admin-books-table thead tr:has(> th.v-data-table-headers--mobile),
+  .admin-books-table tbody tr.v-data-table__tr--mobile {
+    display: none !important;
+  }
+
   /* 分页栏紧凑化：每页数量、页码、翻页按钮保持在一行 */
   .admin-books-table .v-data-table-footer {
     flex-wrap: nowrap !important;

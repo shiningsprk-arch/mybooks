@@ -621,3 +621,65 @@ test("admin books cover column keeps legacy size when the table is tight", async
         expect(metrics.height / metrics.width).toBeLessThan(1.36);
     }
 });
+
+test("admin books mobile hides native mobile rows and keeps card list", async ({ page }) => {
+    const books = [1, 2, 3].map((id) => ({
+        id,
+        title: `Book ${id}`,
+        authors: [`Author ${id}`],
+        translators: [],
+        tags: [],
+        series: "",
+        languages: "zh",
+        publisher: "",
+        pubdate: "",
+        rating: 0,
+        comments: "",
+        files: [{ format: "EPUB", size: 2048 }],
+        category: "Cat1",
+        book_type: 0,
+        book_count: 0,
+        thumb: `/get/thumb_240_320/${id}.jpg?t=1&size=240x320`,
+        img: `/get/cover/${id}.jpg?t=1`,
+        state: {},
+    }));
+    await mockApi(page, makeSession({ isAdmin: true }), {
+        "/api/admin/book/list": { err: "ok", items: books, total: books.length },
+        "/api/admin/settings": { err: "ok", settings: {}, sns: [] },
+        "/api/categories": { err: "ok", categories: [] },
+        "/api/admin/book/fill": { err: "ok", status: { running: false } },
+        "/api/admin/book/aifill": { err: "ok", status: { running: false } },
+    });
+    await page.route("**/get/**", (route) => route.fulfill({
+        status: 200,
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="320"><rect width="240" height="320" fill="#3b82f6"/></svg>',
+    }));
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/admin/books");
+
+    const cards = page.locator(".admin-book-card");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.first()).toBeVisible();
+
+    await expect.poll(() => page.evaluate(() => {
+        const isVisible = (el) => {
+            const rect = el.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            return rect.width > 0 && rect.height > 0 && style.display !== "none" && style.visibility !== "hidden";
+        };
+        const firstCard = document.querySelector(".admin-book-card");
+        return {
+            visibleMobileRows: [...document.querySelectorAll(".admin-books-table tbody tr.v-data-table__tr--mobile")].filter(isVisible).length,
+            visibleMobileHeaders: [...document.querySelectorAll(".admin-books-table th.v-data-table-headers--mobile")].filter(isVisible).length,
+            firstCardTop: firstCard ? firstCard.getBoundingClientRect().top : null,
+        };
+    })).toMatchObject({
+        visibleMobileRows: 0,
+        visibleMobileHeaders: 0,
+    });
+
+    const firstCardTop = await cards.first().evaluate((el) => el.getBoundingClientRect().top);
+    expect(firstCardTop).toBeLessThan(700);
+});
