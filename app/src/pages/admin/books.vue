@@ -286,10 +286,11 @@
       :search="search"
       :headers="responsiveHeaders"
       :items="items"
-      v-model:options="options"
+      v-model:page="options.page"
+      v-model:items-per-page="options.itemsPerPage"
+      v-model:sort-by="options.sortBy"
       :items-length="total"
       :loading="loading"
-      :items-per-page="100"
       :items-per-page-options="[10, 50, 100, 200, 500, 1000]"
       :mobile-breakpoint="600"
     >
@@ -1141,7 +1142,11 @@ export default {
     loading: false,
     scraping: false,
     ai_scraping: false,
-    options: { sortBy: [{ key: "id", order: "desc" }] },
+    options: {
+      page: 1,
+      itemsPerPage: 100,
+      sortBy: [{ key: "id", order: "desc" }],
+    },
     use_dynamic_cover: false,
     progress: {
       count_total: 0,
@@ -1164,6 +1169,7 @@ export default {
     this.checkCurrentState();
     this.checkAIState();
     this.getSettings();
+    this.getDataFromApi();
   },
   watch: {
     options: {

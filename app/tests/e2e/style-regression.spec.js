@@ -468,6 +468,30 @@ test("admin search bar uses placeholder and keeps category text visible", async 
     await expect(searchBar.locator("label")).toHaveCount(0);
 });
 
+test("admin books list defaults to id descending order", async ({ page }) => {
+    const listRequests = [];
+    page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (url.pathname === "/api/admin/book/list") {
+            listRequests.push(url.searchParams);
+        }
+    });
+    await mockApi(page, makeSession({ isAdmin: true }), {
+        "/api/admin/book/list": { err: "ok", items: [], total: 0 },
+        "/api/admin/settings": { err: "ok", settings: { BOOK_NAV: "", DEVICES: [] }, sns: [] },
+        "/api/categories": { err: "ok", categories: [] },
+        "/api/admin/book/fill": { err: "ok", status: { running: false } },
+        "/api/admin/book/aifill": { err: "ok", status: { running: false } },
+    });
+
+    await page.goto("/admin/books");
+    await expect.poll(() => listRequests.length).toBeGreaterThan(0);
+    expect(listRequests[0].get("sort")).toBe("id");
+    expect(listRequests[0].get("desc")).toBe("true");
+    expect(listRequests[0].get("page")).toBe("1");
+    expect(listRequests[0].get("num")).toBe("100");
+});
+
 test("book card comments clamp to two lines without overflowing the card", async ({ page }) => {
     await mockApi(page, makeSession(), {
         "/api/all": {
