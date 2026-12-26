@@ -231,7 +231,6 @@
         v-model="avatar_file"
         show-size
         :error-messages="avatar_error"
-        variant="filled"
       ></v-file-input>
     </AppDialog>
 

@@ -1104,7 +1104,6 @@
                               clearable
                               style="min-width: 220px; font-size: 14px"
                               @update:model-value="onCategorySelected"
-                              variant="filled"
                               item-title="text"
                             >
                               <template v-slot:item="{ item, props }">

@@ -402,12 +402,27 @@ test("empty signup submission is blocked by form validation", async ({ page }) =
         "/api/access": { err: "ok" },
         "/api/user/sign_up": { err: "ok" },
     });
+    await page.addInitScript(() => {
+        localStorage.setItem("appearance_settings", JSON.stringify({ darkMode: false }));
+    });
 
     await page.goto("/signup");
     await page.getByRole("button", { name: /注册|Register/i }).first().click();
 
     await expect(page.locator(".v-messages__message").first()).toBeVisible();
     expect(signupRequests).toHaveLength(0);
+
+    const invalidField = page.locator(".v-field--error").first();
+    await expect(invalidField).toHaveClass(/v-field--variant-outlined/);
+    await invalidField.locator("input").focus();
+    await expect
+        .poll(() =>
+            invalidField.evaluate((el) => {
+                const outline = el.querySelector(".v-field__outline__start");
+                return outline ? getComputedStyle(outline).borderTopColor : null;
+            }),
+        )
+        .toBe("rgb(224, 49, 49)");
 });
 
 test("settings icon selector and metadata source chips remain interactive", async ({ page }) => {
