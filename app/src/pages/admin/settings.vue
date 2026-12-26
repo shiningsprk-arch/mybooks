@@ -338,7 +338,6 @@
                     </template>
                   </v-textarea>
                   <v-select
-                    density="compact"
                     v-else-if="f.type === 'select'"
                     v-model="settings[f.key]"
                     :items="f.items"
@@ -366,7 +365,6 @@
                     </template>
                   </v-select>
                   <v-select
-                    density="compact"
                     v-else-if="f.type === 'select_image'"
                     v-model="settings[f.key]"
                     :items="f.items"
@@ -397,7 +395,6 @@
                   <template v-else-if="f.type === 'meta_sources'">
                     <v-select
                       :key="f.key + '-meta_sources'"
-                      density="compact"
                       v-model:menu="metaSourceMenuOpen"
                       v-model="settings['META_SELECTED_SOURCES']"
                       :items="metaSourceItems"
@@ -627,7 +624,6 @@
                           <v-icon start>{{ f.icon }}</v-icon>{{ $t(f.label) }}
                         </v-btn>
                         <v-select
-                          density="compact"
                           v-else-if="f.type === 'select'"
                           :prepend-inner-icon="f.icon"
                           v-model="settings[f.key]"
@@ -676,8 +672,6 @@
                 >
                   <v-col class="py-0" cols="3">
                     <v-text-field
-                      flat
-                      density="compact"
                       hide-details
                       v-model="friend.text"
                       :placeholder="$t('settings.name')"
@@ -687,8 +681,6 @@
                   </v-col>
                   <v-col class="py-0" cols="9">
                     <v-text-field
-                      flat
-                      density="compact"
                       hide-details
                       v-model="friend.href"
                       :placeholder="$t('settings.link')"
@@ -745,8 +737,6 @@
                 </div>
                 <div id="f-BOOKBARN_TOKEN">
                   <v-text-field
-                    flat
-                    density="compact"
                     v-model="settings['BOOKBARN_TOKEN']"
                     :label="$t('settings.bookbarn_token')"
                     type="text"
@@ -984,7 +974,6 @@
                       :id="'f-SOCIAL_AUTH_' + s2.value.toUpperCase() + '_KEY'"
                     >
                       <v-text-field
-                        density="compact"
                         hide-details
                         v-model="
                           settings[
@@ -1004,7 +993,6 @@
                       "
                     >
                       <v-text-field
-                        density="compact"
                         hide-details
                         v-model="
                           settings[
@@ -1104,7 +1092,6 @@
                       v-model="cacheMaxMb"
                       :items="cacheSizeItems"
                       :label="$t('settings.thumb_cache_size')"
-                      density="compact"
                       style="max-width: 240px"
                       item-title="text"
                     ></v-select>
@@ -6963,6 +6950,13 @@ export default {
   flex: 0 0 32px;
   border-radius: 4px;
   overflow: hidden;
+}
+
+/* 下拉菜单项保留 32px 预览；已选值区域用 24px，保证 44px 标准输入高度不被撑高 */
+.v-field__input .site-icon-preview {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
 }
 
 .settings-page-root .v-card-title {

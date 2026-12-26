@@ -187,7 +187,7 @@ test("header search field keeps solo-inverted tint and readable focus colors", a
     });
 });
 
-test("admin settings single-line fields keep labels non-floating", async ({ page }) => {
+test("admin settings friends rows stay outlined without floating labels", async ({ page }) => {
     await mockApi(page, makeSession({ isAdmin: true }), {
         "/api/admin/settings": {
             err: "ok",
@@ -205,6 +205,7 @@ test("admin settings single-line fields keep labels non-floating", async ({ page
     await expect(section.locator('input[aria-label="名称"]')).toHaveAttribute("placeholder", "名称");
     await expect(section.locator('input[aria-label="链接"]')).toHaveAttribute("placeholder", "链接");
     await expect(section.locator("label")).toHaveCount(0);
+    await expect(section.locator(".v-field--variant-outlined")).toHaveCount(2);
 });
 
 test("author chips keep solid backgrounds", async ({ page }) => {
@@ -358,6 +359,92 @@ test("admin settings text fields float labels when filled", async ({ page }) => 
     await expect(floating).toHaveCount(1);
     const floatingVisibility = await floating.evaluate((el) => getComputedStyle(el).visibility);
     expect(floatingVisibility).not.toBe("hidden");
+});
+
+test("admin settings standard inputs follow DESIGN.md outlined style", async ({ page }) => {
+    await mockApi(page, makeSession({ isAdmin: true }), {
+        "/api/admin/settings": {
+            err: "ok",
+            settings: {
+                site_theme: "light",
+                RESET_MAIL_TITLE: "密码重置",
+                RESET_MAIL_CONTENT: "正文",
+                BOOK_NAV: "",
+                FRIENDS: [],
+                SOCIALS: [],
+                DEVICES: [],
+                READER_MYDICTS: [],
+                HOMEPAGE_CONFIG: {},
+            },
+            sns: [],
+            module_switches: { off: {}, on: {} },
+        },
+        "/api/admin/thanks/notes": { err: "ok", content: "" },
+        "/api/categories": { err: "ok", categories: [] },
+    });
+    await page.addInitScript(() => {
+        localStorage.setItem(
+            "appearance_settings",
+            JSON.stringify({
+                v: 1,
+                darkMode: false,
+                accent: "#1976D2",
+                radius: "8px",
+                background: "default",
+                sidebarIconMode: "multi",
+                sidebarIconColor: null,
+            }),
+        );
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/admin/settings");
+
+    const readField = (selector) =>
+        page.locator(selector).evaluate((el) => {
+            const style = getComputedStyle(el);
+            const outline = el.querySelector(".v-field__outline__start");
+            const outlineStyle = outline ? getComputedStyle(outline) : null;
+            return {
+                outlined: el.classList.contains("v-field--variant-outlined"),
+                height: Math.round(el.getBoundingClientRect().height),
+                radius: style.borderRadius,
+                borderWidth: outlineStyle ? outlineStyle.borderTopWidth : null,
+                borderColor: outlineStyle ? outlineStyle.borderTopColor : null,
+                background: style.backgroundColor,
+            };
+        });
+
+    await expect.poll(() => readField("#f-site_theme .v-field")).toEqual({
+        outlined: true,
+        height: 44,
+        radius: "8px",
+        borderWidth: "1px",
+        borderColor: "rgb(200, 196, 190)",
+        background: "rgb(255, 255, 255)",
+    });
+    await expect.poll(() => readField("#f-site_icon .v-field")).toMatchObject({
+        outlined: true,
+        height: 44,
+    });
+
+    await page.locator('[role="tab"]').filter({ hasText: /用户与访问/ }).click();
+    const resetTitle = page.locator("#f-RESET_MAIL_TITLE .v-field");
+    await expect(resetTitle).toBeVisible();
+    await expect.poll(() => readField("#f-RESET_MAIL_TITLE .v-field")).toEqual({
+        outlined: true,
+        height: 44,
+        radius: "8px",
+        borderWidth: "1px",
+        borderColor: "rgb(200, 196, 190)",
+        background: "rgb(255, 255, 255)",
+    });
+    await expect(page.locator("#f-RESET_MAIL_CONTENT .v-field")).toHaveClass(/v-field--variant-outlined/);
+
+    await page.locator("#f-RESET_MAIL_TITLE input").focus();
+    await expect.poll(() => readField("#f-RESET_MAIL_TITLE .v-field")).toMatchObject({
+        borderWidth: "2px",
+        borderColor: "rgb(25, 118, 210)",
+    });
 });
 
 test("admin search bar uses placeholder and keeps category text visible", async ({ page }) => {

@@ -78,6 +78,16 @@ export default defineNuxtConfig({
             defaults: {
                 VChip: { variant: "flat" },
                 VDataTableFooter: { VSelect: { variant: "underlined" } },
+                // DESIGN.md 的 text-input 规范是白底 + 1px hairline-strong 描边 + 44px；
+                // Vuetify 4 把默认 variant 从 Vuetify 2 的 standard 改成了 filled（灰底圆角框），
+                // 导致未显式传 variant 的标准输入控件与 DESIGN.md 不一致。这里统一成 outlined；
+                // 登录页 underlined、顶栏 solo-inverted、用户设置/BookNav 的 solo 等显式例外保持原样。
+                VTextField: { variant: "outlined" },
+                VTextarea: { variant: "outlined" },
+                VSelect: { variant: "outlined" },
+                VAutocomplete: { variant: "outlined" },
+                VCombobox: { variant: "outlined" },
+                VFileInput: { variant: "outlined" },
                 // Vuetify 2 的选择控件默认 color 为 primary，Vuetify 4 去掉了默认值
                 // （未传 color 时图标继承 currentColor → 黑色）。这里恢复为跟随主色。
                 VCheckbox: { color: "primary" },
